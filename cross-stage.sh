@@ -25,7 +25,7 @@ ADDITIONAL_PACKAGES="
   net-wireless/wpa_supplicant
   app-editors/vim
   app-admin/metalog
-  net-misc/ntp
+  net-misc/chrony
   dev-vcs/git
   sys-devel/mold
   dev-lang/go

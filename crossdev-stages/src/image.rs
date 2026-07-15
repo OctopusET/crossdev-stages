@@ -337,6 +337,7 @@ fn default_deps(
     target: &Target,
     board: &BoardConfig,
     boards_root: &Utf8Path,
+    defaults_root: &Utf8Path,
     sync_tree: bool,
 ) -> Result<()> {
     let host_runner = board_runner(sandbox, board);
@@ -344,73 +345,36 @@ fn default_deps(
         crate::portage::sync_portage_tree(&host_runner)?;
     }
 
-    let sandbox_pkgs = boards_root.join(&board.name).join("sandbox-packages.txt");
-    if sandbox_pkgs.exists() {
+    // Sandbox extras: defaults are already installed during prepare; only the
+    // board's own extras (e.g. grub for pentium-mmx) need emerging here.
+    // merge() with an empty base means a `-atom` line here can only cancel
+    // the board's own extras, never uninstall a prepare-time default.
+    let board_dir = boards_root.join(&board.name);
+    let board_sandbox = crate::package_list::merge(
+        Vec::new(),
+        crate::package_list::read_optional(&board_dir.join("sandbox-packages.txt"))?,
+    );
+    if !board_sandbox.is_empty() {
+        let portage_dir = sandbox.dir.join("etc/portage");
+        crate::package_list::write_accept_keywords(&board_sandbox, &portage_dir)?;
+        // USE overrides from sandbox-packages.use, e.g. "sys-boot/grub grub_platforms_pc"
+        crate::package_list::write_package_use(
+            &board_dir.join("sandbox-packages.use"),
+            &portage_dir,
+        )?;
         let portage = Portage::new(&host_runner, sandbox.backend());
-        let content = std::fs::read_to_string(&sandbox_pkgs)?;
-        let lines: Vec<&str> = content
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect();
-
-        // Write package.accept_keywords entries for packages with keyword overrides.
-        // Format: "atom [keywords]" — e.g. "sys-boot/syslinux **" or "dev-libs/foo ~amd64"
-        let accept_keywords_dir = sandbox.dir.join("etc/portage/package.accept_keywords");
-        std::fs::create_dir_all(&accept_keywords_dir)?;
-        let mut pkgs: Vec<&str> = Vec::new();
-        for line in &lines {
-            let parts: Vec<&str> = line.splitn(2, char::is_whitespace).collect();
-            let atom = parts[0];
-            pkgs.push(atom);
-            if parts.len() > 1 {
-                let keywords = parts[1].trim();
-                let safe_name = atom.replace('/', "_");
-                std::fs::write(
-                    accept_keywords_dir.join(&safe_name),
-                    format!("{atom} {keywords}\n"),
-                )?;
-            }
-        }
-
-        // Write package.use entries from sandbox-packages.use.
-        // Format: "atom use_flags..." — e.g. "sys-boot/syslinux bios -uefi"
-        let sandbox_use = boards_root.join(&board.name).join("sandbox-packages.use");
-        if sandbox_use.exists() {
-            let use_dir = sandbox.dir.join("etc/portage/package.use");
-            std::fs::create_dir_all(&use_dir)?;
-            let use_content = std::fs::read_to_string(&sandbox_use)?;
-            for line in use_content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let parts: Vec<&str> = line.splitn(2, char::is_whitespace).collect();
-                let atom = parts[0];
-                let safe_name = atom.replace('/', "_");
-                std::fs::write(use_dir.join(&safe_name), format!("{line}\n"))?;
-            }
-        }
-
-        if !pkgs.is_empty() {
-            portage.emerge(&pkgs)?;
-        }
+        portage.emerge(&crate::package_list::atoms(&board_sandbox))?;
     }
 
-    let target_pkgs = boards_root.join(&board.name).join("target-packages.txt");
-    let content = if target_pkgs.exists() {
-        std::fs::read_to_string(&target_pkgs)?
-    } else {
-        String::new()
-    };
-    let pkgs: Vec<&str> = content
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
+    // Target packages: defaults UNION board extras MINUS board `-atom` lines.
+    // Always invoke cross_emerge_update so `@world` still refreshes if the list is empty.
+    let target_pkgs = crate::package_list::merge(
+        crate::package_list::read_required(&defaults_root.join("target-packages.txt"))?,
+        crate::package_list::read_optional(&board_dir.join("target-packages.txt"))?,
+    );
     let target_runner = host_runner.with_target(&target.dir);
     let portage = Portage::new(&target_runner, sandbox.backend());
-    portage.cross_emerge_update(&board.chost(), &pkgs)?;
+    portage.cross_emerge_update(&board.chost(), &crate::package_list::atoms(&target_pkgs))?;
 
     Ok(())
 }
@@ -619,6 +583,7 @@ fn board_runner(sandbox: &Sandbox, board: &BoardConfig) -> SandboxRunner {
 // ── Pipeline ────────────────────────────────────────────────────────────────
 
 /// Dispatch the default implementation of a known step.
+#[allow(clippy::too_many_arguments)]
 fn default_for_step(
     step: Step,
     runner: &SandboxRunner,
@@ -627,10 +592,19 @@ fn default_for_step(
     target: &Target,
     board: &BoardConfig,
     boards_root: &Utf8Path,
+    defaults_root: &Utf8Path,
 ) -> Result<()> {
     match step {
         // `build` calls `default_deps` itself so it can honour `--sync`.
-        Step::Deps => default_deps(runner, sandbox, target, board, boards_root, false),
+        Step::Deps => default_deps(
+            runner,
+            sandbox,
+            target,
+            board,
+            boards_root,
+            defaults_root,
+            false,
+        ),
         Step::Checkout => default_checkout(runner, board),
         Step::Bootloader => default_bootloader(runner, board),
         Step::Kernel => default_kernel(runner, board),
@@ -639,12 +613,14 @@ fn default_for_step(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     ws: &Workspace,
     sandbox: &Sandbox,
     target: &Target,
     board: &BoardConfig,
     boards_root: &Utf8Path,
+    defaults_root: &Utf8Path,
     steps: Option<&[String]>,
     sync_tree: bool,
 ) -> Result<()> {
@@ -689,9 +665,26 @@ pub fn build(
         let result = match parsed {
             Some(s) => run_step(s, &bld, &runner, boards_root, board, |r| {
                 if s == Step::Deps {
-                    default_deps(r, sandbox, target, board, boards_root, sync_tree)
+                    default_deps(
+                        r,
+                        sandbox,
+                        target,
+                        board,
+                        boards_root,
+                        defaults_root,
+                        sync_tree,
+                    )
                 } else {
-                    default_for_step(s, r, &bld, sandbox, target, board, boards_root)
+                    default_for_step(
+                        s,
+                        r,
+                        &bld,
+                        sandbox,
+                        target,
+                        board,
+                        boards_root,
+                        defaults_root,
+                    )
                 }
             }),
             None => {
