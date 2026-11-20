@@ -1,0 +1,3 @@
+# Sandbox packages for k3.
+# The vendor u-boot compresses u-boot.itb with lzop (board/spacemit/k3/config.mk).
+app-arch/lzop

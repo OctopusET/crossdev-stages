@@ -49,6 +49,10 @@ impl<'a> MakeConf<'a> {
             ),
             ("FEATURES", features.to_string()),
             ("ACCEPT_KEYWORDS", format!("~{garch}")),
+            // Block live ebuilds across host, crossdev, target, and em
+            // make-conf (broader than reject_live_target_gcc, which only
+            // masks =sys-devel/gcc-*.9999* in the cross prefix).
+            ("ACCEPT_PROPERTIES", "* -live".to_string()),
             ("PORT_LOGDIR", format!("/var/log/portage/{garch}")),
         ];
 
@@ -276,17 +280,22 @@ impl<'a> Portage<'a> {
     ///
     /// `ver_prefix` selects a version glob (`=sys-devel/gcc-15.2*`, quoted so the
     /// shell cannot expand it); `None` takes the best available in the slot.
+    ///
+    /// The slot is accepted with `**` so an unkeyworded release works, and
+    /// that also admits the branch's live `9999` ebuild, which would win.
     pub fn emerge_host_gcc(&self, slot: &str, ver_prefix: Option<&str>) -> Result<()> {
+        const NO_LIVE: &str = "ACCEPT_PROPERTIES='* -live'";
         match ver_prefix {
             Some(prefix) => {
-                tracing::info!("Emerging =sys-devel/gcc-{prefix}* (host)…");
-                self.runner
-                    .run(&format!("emerge -b -k '=sys-devel/gcc-{prefix}*'"))
+                tracing::info!("Emerging =sys-devel/gcc-{prefix}* (host)...");
+                self.runner.run(&format!(
+                    "{NO_LIVE} emerge -b -k '=sys-devel/gcc-{prefix}*'"
+                ))
             }
             None => {
-                tracing::info!("Emerging sys-devel/gcc:{slot} (host)…");
+                tracing::info!("Emerging sys-devel/gcc:{slot} (host)...");
                 self.runner
-                    .run(&format!("emerge -b -k sys-devel/gcc:{slot}"))
+                    .run(&format!("{NO_LIVE} emerge -b -k sys-devel/gcc:{slot}"))
             }
         }
     }
