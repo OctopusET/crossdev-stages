@@ -13,10 +13,12 @@ pub struct Target {
     pub arch: String,
 }
 
-/// Lifecycle of a target stage, derived from its `.stage1` / `.updated` markers.
+/// Lifecycle of a target stage, derived from its `.stage1` / `.updated` markers
+/// and stage3 VDB (`var/db/pkg`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetState {
     Unpacked,
+    Stage3 { updated: Option<String> },
     Stage1 { updated: Option<String> },
 }
 
@@ -24,27 +26,43 @@ impl TargetState {
     pub fn label(&self) -> &'static str {
         match self {
             TargetState::Unpacked => "unpacked",
+            TargetState::Stage3 { .. } => "stage3",
             TargetState::Stage1 { .. } => "stage1",
         }
     }
 
     pub fn updated(&self) -> Option<&str> {
         match self {
-            TargetState::Stage1 { updated } => updated.as_deref(),
+            TargetState::Stage3 { updated } | TargetState::Stage1 { updated } => updated.as_deref(),
             TargetState::Unpacked => None,
         }
     }
 }
 
+fn read_updated(dir: &Utf8Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(".updated"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+        })
+}
+
 /// Read target state directly from a directory (no `.arch` needed).
 pub fn state_of(dir: &Utf8Path) -> TargetState {
-    if !dir.join(".stage1").exists() {
-        return TargetState::Unpacked;
+    if dir.join(".stage1").exists() {
+        return TargetState::Stage1 {
+            updated: read_updated(dir),
+        };
     }
-    let updated = std::fs::read_to_string(dir.join(".updated"))
-        .ok()
-        .map(|s| s.trim().to_string());
-    TargetState::Stage1 { updated }
+    if dir.join("var/db/pkg").is_dir() {
+        return TargetState::Stage3 {
+            updated: read_updated(dir),
+        };
+    }
+    TargetState::Unpacked
 }
 
 impl Target {
@@ -78,14 +96,14 @@ impl Target {
         state_of(&self.dir)
     }
 
-    /// Refuse to update a stage that was never bootstrapped. Without this
-    /// guard, `@world` could run on a bare unpacked stage3 and still write
-    /// `.updated`, producing a state that never legitimately existed.
-    fn ensure_stage1(&self) -> Result<()> {
+    /// Refuse to update an empty target directory that has neither `.stage1`
+    /// nor an unpacked stage3 VDB (`var/db/pkg`).
+    fn ensure_bootstrapped(&self) -> Result<()> {
         if self.state() == TargetState::Unpacked {
             return Err(Error::CommandFailed {
                 code: 1,
-                reason: "target not bootstrapped; run 'target stage1' first".into(),
+                reason: "target not bootstrapped; unpack a stage3 or run 'target stage1' first"
+                    .into(),
             });
         }
         Ok(())
@@ -126,7 +144,7 @@ impl Target {
 
     /// Update the target stage (`@world` rebuild).
     pub fn update(&self, sandbox: &Sandbox) -> Result<()> {
-        self.ensure_stage1()?;
+        self.ensure_bootstrapped()?;
         let chost = chost_for_arch(&self.arch)?;
         let runner = sandbox.runner().with_target(&self.dir);
         let portage = Portage::new(&runner, sandbox.backend());
@@ -277,36 +295,56 @@ mod tests {
     fn state_from_markers() {
         let dir = TempDir::new("state");
         assert_eq!(state_of(dir.target().dir.as_path()), TargetState::Unpacked);
+        std::fs::create_dir_all(dir.0.join("var/db/pkg")).unwrap();
+        assert_eq!(
+            state_of(dir.target().dir.as_path()),
+            TargetState::Stage3 { updated: None }
+        );
+        std::fs::write(
+            dir.0.join(".updated"),
+            "2026-01-01T00:00:00Z\n2026-01-02T00:00:00Z\n",
+        )
+        .unwrap();
+        assert_eq!(
+            state_of(dir.target().dir.as_path()),
+            TargetState::Stage3 {
+                updated: Some("2026-01-02T00:00:00Z".into())
+            }
+        );
         std::fs::write(dir.0.join(".stage1"), "").unwrap();
         assert_eq!(
             state_of(dir.target().dir.as_path()),
-            TargetState::Stage1 { updated: None }
-        );
-        std::fs::write(dir.0.join(".updated"), "2026-01-01T00:00:00Z\n").unwrap();
-        assert_eq!(
-            state_of(dir.target().dir.as_path()),
             TargetState::Stage1 {
-                updated: Some("2026-01-01T00:00:00Z".into())
+                updated: Some("2026-01-02T00:00:00Z".into())
             }
         );
     }
 
     #[test]
-    fn update_requires_stage1() {
+    fn update_accepts_stage3_or_stage1() {
         let dir = TempDir::new("guard");
         let tgt = dir.target();
-        assert!(tgt.ensure_stage1().is_err());
+        assert!(tgt.ensure_bootstrapped().is_err());
+        std::fs::create_dir_all(dir.0.join("var/db/pkg")).unwrap();
+        assert!(tgt.ensure_bootstrapped().is_ok());
+        std::fs::remove_dir_all(dir.0.join("var")).unwrap();
+        assert!(tgt.ensure_bootstrapped().is_err());
         std::fs::write(dir.0.join(".stage1"), "").unwrap();
-        assert!(tgt.ensure_stage1().is_ok());
+        assert!(tgt.ensure_bootstrapped().is_ok());
     }
 
     #[test]
     fn state_labels_and_timestamp() {
-        let state = TargetState::Stage1 {
+        let stage1 = TargetState::Stage1 {
             updated: Some("ts".into()),
         };
-        assert_eq!(state.label(), "stage1");
-        assert_eq!(state.updated(), Some("ts"));
+        assert_eq!(stage1.label(), "stage1");
+        assert_eq!(stage1.updated(), Some("ts"));
+        let stage3 = TargetState::Stage3 {
+            updated: Some("ts3".into()),
+        };
+        assert_eq!(stage3.label(), "stage3");
+        assert_eq!(stage3.updated(), Some("ts3"));
         assert_eq!(TargetState::Unpacked.label(), "unpacked");
         assert_eq!(TargetState::Unpacked.updated(), None);
     }
