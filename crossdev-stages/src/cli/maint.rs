@@ -287,7 +287,7 @@ fn doctor(ws: &Workspace, boards_root: &camino::Utf8Path) -> Result<()> {
     if let (Some(sb_dir), Some(state)) = (sandboxes.first(), first_state) {
         check!(
             &format!("sandbox {} prepared", sb_dir.file_name().unwrap_or("?")),
-            state != sandbox::SandboxState::Unpacked
+            state == sandbox::SandboxState::Prepared
         );
     }
 
@@ -309,13 +309,13 @@ fn doctor(ws: &Workspace, boards_root: &camino::Utf8Path) -> Result<()> {
             println!("Run 'crossdev-stages maint recover' to unmount stale sandbox mounts.");
         }
         match first_state {
-            Some(sandbox::SandboxState::Unpacked) => println!(
+            None | Some(sandbox::SandboxState::Unpacked) => println!(
                 "Run 'crossdev-stages sandbox setup' and 'sandbox prepare' to fix."
             ),
             Some(sandbox::SandboxState::BarePrepared) => println!(
                 "Sandbox is bare-prepared: run 'crossdev-stages sandbox prepare' to install host dependencies."
             ),
-            Some(sandbox::SandboxState::Prepared) | None => {}
+            Some(sandbox::SandboxState::Prepared) => {}
         }
     }
     Ok(())
