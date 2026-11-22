@@ -1,5 +1,5 @@
 #! /bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 # crossdev-stages: Gentoo cross-compilation in hakoniwa sandboxes
 #
 # Manages sandboxes, sysroots, targets, and board image builds.
@@ -29,6 +29,7 @@ step_marker() { printf '%s' "${STEP_MARKERS[$1]}"; }
 mark_step_done() {
     local build_dir="$1" step="$2"
     printf '%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" > "$build_dir/.$(step_marker "$step")"
+    rm -f "$build_dir/.failed-${step}"
 }
 
 build_is_packed() { [[ -f "$1/.${STEP_MARKERS[pack]}" ]]; }
@@ -515,6 +516,7 @@ image_install_deps() {
     local sandbox_dir="$1"
     local target_dir="$2"
     local board="$3"
+    local prev_sysroot="${CURRENT_SYSROOT:-}"
     load_board_config "$board"
 
     local sandbox_pkgs="$BOARD_CFG_DIR/sandbox-packages.txt"
@@ -523,9 +525,13 @@ image_install_deps() {
     local chost
     chost=$(chost_for_arch "$target_arch")
 
-    # Resolve the same context as `image build`, so a standalone invocation
-    # operates on the same sysroot as the one inside the pipeline.
-    resolve_build_context "$target_arch" "${SYSROOT:-}" || return 1
+    # Preserve an already-resolved build context from `image build`; only
+    # resolve here on standalone `image install-deps` (honouring overrides).
+    if [[ -z "$prev_sysroot" ]]; then
+        [[ -n "${CROSSDEV_SYSROOT:-}" ]] && SYSROOT="$CROSSDEV_SYSROOT"
+        [[ -n "${opt_sysroot:-}" ]] && SYSROOT="$opt_sysroot"
+        resolve_build_context "$target_arch" "${SYSROOT:-}" || return 1
+    fi
     local sysroot_dir="${CURRENT_SYSROOT:-$sandbox_dir/usr/$chost}"
     apply_workarounds "$sysroot_dir"
 
