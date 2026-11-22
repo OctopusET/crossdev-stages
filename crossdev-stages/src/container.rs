@@ -11,11 +11,11 @@ use crate::workspace::Workspace;
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/bin";
 
 /// `bash --login` re-reads `/etc/profile.env`, whose PATH on baselayout
-/// systems can omit `/bin`, `/sbin` and `/usr/sbin`. Setting PATH on the
-/// hakoniwa command is not enough — the login shell overwrites it — so
-/// re-export it inside the shell that actually runs the command.
+/// systems can omit `/bin`, `/sbin` and `/usr/sbin` while adding entries such
+/// as `/usr/lib/llvm/<slot>/bin`. Append `SANDBOX_PATH` to the login shell's
+/// `$PATH` so `/etc/profile.env` entries are preserved.
 fn login_command(cmd: &str) -> String {
-    format!("export PATH={SANDBOX_PATH}; {cmd}")
+    format!("export PATH=\"$PATH:{SANDBOX_PATH}\"; {cmd}")
 }
 
 /// Abstraction over the hakoniwa container API, modeling the four
@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn login_command_restores_full_path() {
         let cmd = login_command("echo hi");
-        assert!(cmd.starts_with("export PATH="));
+        assert!(cmd.starts_with("export PATH=\"$PATH:"));
         assert!(cmd.contains("/usr/sbin:/usr/bin:/sbin:/bin"));
         assert!(cmd.ends_with("echo hi"));
     }
