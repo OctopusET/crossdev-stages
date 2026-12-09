@@ -230,17 +230,17 @@ impl Build {
 //   post-{step}.sh      →  runs after Rust default
 // Assemble builds the initramfs after post-assemble.sh, so files that hook adds reach it.
 
-/// Deps always runs. Assemble and pack run again while the target's
-/// package set is newer than the packed image. Pack waits until assemble
-/// has refreshed `gen/` since that change. Other steps stay skipped.
+/// Deps and incomplete steps always run. Once done, assemble and pack run again
+/// while the target's package set is newer than the packed image; pack waits
+/// until assemble has refreshed `gen/` since that change. Other steps stay skipped.
 fn step_is_current(step: Step, done: bool, image_stale: bool, assemble_fresh: bool) -> bool {
-    if step == Step::Deps {
+    if step == Step::Deps || !done {
         return false;
     }
     if image_stale && step == Step::Pack && !assemble_fresh {
         return true;
     }
-    done && !(image_stale && matches!(step, Step::Assemble | Step::Pack))
+    !(image_stale && matches!(step, Step::Assemble | Step::Pack))
 }
 
 /// Installed package identity: VDB directory name plus its mtime.
@@ -701,19 +701,8 @@ pub fn build(
         };
 
         let elapsed = step_start.elapsed();
-        match result {
+        match record_step_outcome(&bld, &target.dir, step, skipped, before.as_deref(), result) {
             Ok(()) => {
-                if let Some(before) = before {
-                    if vdb_fingerprint(&target.dir)? != before {
-                        bld.mark_image_stale()?;
-                    }
-                }
-                if *step == Step::Assemble.name() && !skipped {
-                    bld.note_assemble_fresh()?;
-                }
-                if *step == Step::Pack.name() && !skipped {
-                    bld.clear_image_stale()?;
-                }
                 println!("    {} done ({})", step, format_duration(elapsed));
             }
             Err(e) => {
@@ -725,6 +714,29 @@ pub fn build(
 
     let total_elapsed = build_start.elapsed();
     println!("\nBuild complete: {}", format_duration(total_elapsed));
+    Ok(())
+}
+
+fn record_step_outcome(
+    bld: &Build,
+    target_dir: &Utf8Path,
+    step: &str,
+    skipped: bool,
+    before: Option<&[(String, std::time::SystemTime)]>,
+    result: Result<()>,
+) -> Result<()> {
+    result?;
+    if let Some(before) = before {
+        if vdb_fingerprint(target_dir)? != before {
+            bld.mark_image_stale()?;
+        }
+    }
+    if step == Step::Assemble.name() && !skipped {
+        bld.note_assemble_fresh()?;
+    }
+    if step == Step::Pack.name() && !skipped && bld.assemble_is_fresh() {
+        bld.clear_image_stale()?;
+    }
     Ok(())
 }
 
@@ -831,6 +843,23 @@ mod tests {
         assert!(step_is_current(Step::Pack, true, true, false));
         assert!(step_is_current(Step::Kernel, true, true, false));
         assert!(!step_is_current(Step::Assemble, false, false, true));
+        assert!(!step_is_current(Step::Pack, false, true, false));
+        assert!(!step_is_current(Step::Pack, false, true, true));
+        assert!(!step_is_current(Step::Pack, false, false, true));
+    }
+
+    #[test]
+    fn pack_only_clears_image_stale_when_assemble_is_fresh() {
+        let dir = TempDir::new("pack-stale");
+        let build = dir.build();
+        build.mark_image_stale().unwrap();
+
+        record_step_outcome(&build, &dir.0, Step::Pack.name(), false, None, Ok(())).unwrap();
+        assert!(build.image_is_stale());
+
+        build.note_assemble_fresh().unwrap();
+        record_step_outcome(&build, &dir.0, Step::Pack.name(), false, None, Ok(())).unwrap();
+        assert!(!build.image_is_stale());
     }
 
     #[test]
