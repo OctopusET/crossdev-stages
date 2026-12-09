@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -15,8 +16,13 @@ use camino::{Utf8Path, Utf8PathBuf};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use serde::Deserialize;
 
-/// The FIFO's name in the log dir
-pub const FIFO: &str = "em-activity.fifo";
+/// Per-process sequence number appended to FIFO filenames to avoid collisions.
+static FIFO_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_fifo_name() -> String {
+    let seq = FIFO_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("em-activity-{}-{seq}.fifo", std::process::id())
+}
 
 /// How long the reader waits for an event before refreshing the bars
 const TICK: Duration = Duration::from_millis(250);
@@ -392,20 +398,20 @@ impl Render for Fancy {
 /// em's event stream for one command, drawn while it runs
 pub struct Watch {
     /// Held open so the reader sees EOF only once em and this have both closed it
-    keepalive: File,
+    keepalive: Option<File>,
+    fifo_name: String,
     fifo: Utf8PathBuf,
-    reader: JoinHandle<()>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl Watch {
-    /// Create the FIFO in `log_dir` and start drawing what em writes to it
+    /// Create a unique FIFO in `log_dir` and start drawing what em writes to it
     pub fn start(
         sandbox_dir: &Utf8Path,
         log_dir: &Utf8Path,
         output: Output,
     ) -> std::io::Result<Self> {
-        let fifo = log_dir.join(FIFO);
-        let (read, keepalive) = open_fifo(&fifo)?;
+        let (fifo_name, fifo, read, keepalive) = create_unique_fifo_with(log_dir, next_fifo_name)?;
         let paths = Paths {
             sandbox_dir: sandbox_dir.to_owned(),
             log_dir: log_dir.to_owned(),
@@ -423,38 +429,89 @@ impl Watch {
                 skipped: Skipped::default(),
             }),
         };
-        let reader = std::thread::spawn(move || read_events(read, render));
+        let reader = match std::thread::Builder::new().spawn(move || read_events(read, render)) {
+            Ok(handle) => handle,
+            Err(e) => {
+                drop(keepalive);
+                let _ = std::fs::remove_file(&fifo);
+                return Err(e);
+            }
+        };
         Ok(Self {
-            keepalive,
+            keepalive: Some(keepalive),
+            fifo_name,
             fifo,
-            reader,
+            reader: Some(reader),
         })
     }
 
+    /// FIFO filename inside `log_dir` (exposed at `/var/log` in the sandbox).
+    pub fn fifo_name(&self) -> &str {
+        &self.fifo_name
+    }
+
+    fn cleanup(&mut self) {
+        self.keepalive.take();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+            let _ = std::fs::remove_file(&self.fifo);
+        }
+    }
+
     /// Wait for the last event once em has exited
-    pub fn finish(self) {
-        drop(self.keepalive);
-        let _ = self.reader.join();
-        let _ = std::fs::remove_file(&self.fifo);
+    pub fn finish(mut self) {
+        self.cleanup();
     }
 }
 
-/// A fresh FIFO at `path`: its blocking read end and a write end that keeps it from EOF
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn create_unique_fifo_with(
+    log_dir: &Utf8Path,
+    mut make_name: impl FnMut() -> String,
+) -> std::io::Result<(String, Utf8PathBuf, File, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    for _ in 0..MAX_ATTEMPTS {
+        let name = make_name();
+        let path = log_dir.join(&name);
+        match open_fifo(&path) {
+            Ok((read, keepalive)) => return Ok((name, path, read, keepalive)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique activity FIFO",
+    ))
+}
+
+/// A fresh FIFO at `path`: its blocking read end and a write end that keeps it from EOF.
+/// Returns `AlreadyExists` if `path` exists and unlinks `path` on partial open failure.
 fn open_fifo(path: &Utf8Path) -> std::io::Result<(File, File)> {
-    let _ = std::fs::remove_file(path);
     let c_path = std::ffi::CString::new(path.as_str())?;
     // SAFETY: `c_path` is a valid NUL-terminated path.
     if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // Opening the read end non-blocking does not wait for a writer; reads then block again.
-    let read = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    set_blocking(&read)?;
-    let keepalive = std::fs::OpenOptions::new().write(true).open(path)?;
-    Ok((read, keepalive))
+    let opened = (|| {
+        // Opening the read end non-blocking does not wait for a writer; reads then block again.
+        let read = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        set_blocking(&read)?;
+        let keepalive = std::fs::OpenOptions::new().write(true).open(path)?;
+        Ok((read, keepalive))
+    })();
+    if opened.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    opened
 }
 
 fn set_blocking(file: &File) -> std::io::Result<()> {
@@ -606,11 +663,14 @@ mod tests {
 
     #[test]
     fn the_reader_drains_every_writer_before_it_stops() {
-        let dir = std::env::temp_dir().join(format!("crossdev-stages-fifo-{}", std::process::id()));
+        let dir = Utf8PathBuf::try_from(
+            std::env::temp_dir().join(format!("crossdev-stages-fifo-{}", std::process::id())),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let fifo = Utf8PathBuf::try_from(dir.join(FIFO)).unwrap();
+        let (_, fifo, read, keepalive) = create_unique_fifo_with(&dir, next_fifo_name).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (read, keepalive) = open_fifo(&fifo).unwrap();
         let record = Record(Arc::clone(&seen));
         let reader = std::thread::spawn(move || read_events(read, Box::new(record)));
         // Two writers in turn, as two em steps open and close the path; the first close is no EOF.
@@ -654,5 +714,56 @@ mod tests {
             "/sb/var/tmp/portage/a/b-1/temp/build.log"
         );
         assert_eq!(duration(192.4), "3m12s");
+    }
+
+    #[test]
+    fn create_unique_fifo_retries_on_existing_entry() {
+        let dir = Utf8PathBuf::try_from(
+            std::env::temp_dir().join(format!("crossdev-stages-fifo-retry-{}", std::process::id())),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("taken.fifo");
+        std::fs::write(&existing, "keep").unwrap();
+
+        let mut names = ["taken.fifo", "fresh.fifo"].into_iter().map(str::to_string);
+        let (name, path, _read, _keepalive) =
+            create_unique_fifo_with(&dir, || names.next().unwrap()).unwrap();
+        assert_eq!(name, "fresh.fifo");
+        assert_eq!(path, dir.join("fresh.fifo"));
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watch_uses_unique_fifos_and_removes_them_on_finish_and_drop() {
+        let dir = Utf8PathBuf::try_from(
+            std::env::temp_dir().join(format!("crossdev-stages-watch-{}", std::process::id())),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = format!("em-activity-{}-", std::process::id());
+
+        let first = Watch::start(&dir, &dir, Output::Quiet).unwrap();
+        let second = Watch::start(&dir, &dir, Output::Quiet).unwrap();
+        assert_ne!(first.fifo_name(), second.fifo_name());
+        assert!(first.fifo_name().starts_with(&prefix) && first.fifo_name().ends_with(".fifo"));
+        assert!(second.fifo_name().starts_with(&prefix) && second.fifo_name().ends_with(".fifo"));
+
+        let first_path = dir.join(first.fifo_name());
+        let second_path = dir.join(second.fifo_name());
+        assert!(first_path.exists());
+        assert!(second_path.exists());
+
+        first.finish();
+        assert!(!first_path.exists());
+        assert!(second_path.exists());
+
+        drop(second);
+        assert!(!second_path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

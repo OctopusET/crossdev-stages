@@ -82,7 +82,7 @@ impl SandboxRunner {
 
     /// Run an em command; under `--output quiet|fancy` its events are drawn and its output logged.
     pub fn run_em(&self, cmd: &str) -> Result<()> {
-        use crate::activity::{Output, Watch, FIFO};
+        use crate::activity::{Output, Watch};
         let output = crate::activity::output();
         if output == Output::Plain {
             return self.run(cmd);
@@ -90,8 +90,9 @@ impl SandboxRunner {
         std::fs::create_dir_all(&self.log_dir)?;
         let log = format!("em-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S"));
         let watch = Watch::start(&self.sandbox_dir, &self.log_dir, output)?;
+        let fifo = watch.fifo_name();
         let result = self.run(&format!(
-            "{cmd} --activity-jsonl /var/log/{FIFO} > /var/log/{log} 2>&1"
+            "{cmd} --activity-jsonl /var/log/{fifo} > /var/log/{log} 2>&1"
         ));
         watch.finish();
         if result.is_err() {
