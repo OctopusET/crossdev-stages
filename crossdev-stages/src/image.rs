@@ -717,6 +717,17 @@ pub fn build(
     Ok(())
 }
 
+fn mark_stale_if_vdb_changed(
+    bld: &Build,
+    target_dir: &Utf8Path,
+    before: &[(String, std::time::SystemTime)],
+) -> Result<()> {
+    if vdb_fingerprint(target_dir)? != before {
+        bld.mark_image_stale()?;
+    }
+    Ok(())
+}
+
 fn record_step_outcome(
     bld: &Build,
     target_dir: &Utf8Path,
@@ -725,19 +736,30 @@ fn record_step_outcome(
     before: Option<&[(String, std::time::SystemTime)]>,
     result: Result<()>,
 ) -> Result<()> {
-    result?;
-    if let Some(before) = before {
-        if vdb_fingerprint(target_dir)? != before {
-            bld.mark_image_stale()?;
+    match result {
+        Ok(()) => {
+            if let Some(before) = before {
+                mark_stale_if_vdb_changed(bld, target_dir, before)?;
+            }
+            if step == Step::Assemble.name() && !skipped {
+                bld.note_assemble_fresh()?;
+            }
+            if step == Step::Pack.name() && !skipped && bld.assemble_is_fresh() {
+                bld.clear_image_stale()?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(before) = before {
+                if let Err(stale_err) = mark_stale_if_vdb_changed(bld, target_dir, before) {
+                    tracing::warn!(
+                        "Failed to update image stale marker after deps error: {stale_err}"
+                    );
+                }
+            }
+            Err(e)
         }
     }
-    if step == Step::Assemble.name() && !skipped {
-        bld.note_assemble_fresh()?;
-    }
-    if step == Step::Pack.name() && !skipped && bld.assemble_is_fresh() {
-        bld.clear_image_stale()?;
-    }
-    Ok(())
 }
 
 fn format_duration(d: std::time::Duration) -> String {
@@ -860,6 +882,69 @@ mod tests {
         build.note_assemble_fresh().unwrap();
         record_step_outcome(&build, &dir.0, Step::Pack.name(), false, None, Ok(())).unwrap();
         assert!(!build.image_is_stale());
+    }
+
+    #[test]
+    fn failed_deps_marks_image_stale_without_masking_error() {
+        let build_dir = TempDir::new("deps-err-build");
+        let target_dir = TempDir::new("deps-err-target");
+        let build = build_dir.build();
+        let before = vdb_fingerprint(&target_dir.0).unwrap();
+        let make_err = || {
+            Err(crate::error::Error::CommandFailed {
+                code: 42,
+                reason: "emerge failed".into(),
+            })
+        };
+
+        let err = record_step_outcome(
+            &build,
+            &target_dir.0,
+            Step::Deps.name(),
+            false,
+            Some(&before),
+            make_err(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::Error::CommandFailed { code: 42, .. }
+        ));
+        assert!(!build.image_is_stale());
+
+        std::fs::create_dir_all(target_dir.0.join("var/db/pkg/sys-apps/busybox-1.36")).unwrap();
+        let err = record_step_outcome(
+            &build,
+            &target_dir.0,
+            Step::Deps.name(),
+            false,
+            Some(&before),
+            make_err(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::Error::CommandFailed { code: 42, .. }
+        ));
+        assert!(build.image_is_stale());
+
+        // A secondary failure writing .image-stale must not mask the original deps error.
+        let blocked_dir = TempDir::new("deps-err-blocked");
+        let blocked = blocked_dir.build();
+        std::fs::create_dir(blocked.image_stale_path()).unwrap();
+        let err = record_step_outcome(
+            &blocked,
+            &target_dir.0,
+            Step::Deps.name(),
+            false,
+            Some(&before),
+            make_err(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::Error::CommandFailed { code: 42, .. }
+        ));
     }
 
     #[test]
