@@ -293,7 +293,7 @@ impl Render for Fancy {
         match event {
             Event::StepStart { index, of, label } => {
                 let bar = self.steps(of);
-                bar.set_position(u64::from(index - 1));
+                bar.set_position(u64::from(index.saturating_sub(1).min(of)));
                 bar.set_message(label);
             }
             Event::StepEnd {
@@ -765,5 +765,37 @@ mod tests {
         drop(second);
         assert!(!second_path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fancy_step_start_clamps_out_of_range_indices() {
+        let new_fancy = || Fancy {
+            paths: Paths {
+                sandbox_dir: "/sb".into(),
+                log_dir: "/logs/sb".into(),
+            },
+            multi: MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden()),
+            steps: None,
+            session: None,
+            skipped: Skipped::default(),
+        };
+
+        let mut fancy = new_fancy();
+        for (index, expected) in [(0, 0), (1, 0), (3, 2), (9, 4)] {
+            fancy.event(Event::StepStart {
+                index,
+                of: 4,
+                label: "step".into(),
+            });
+            assert_eq!(fancy.steps.as_ref().unwrap().position(), expected);
+        }
+
+        let mut empty = new_fancy();
+        empty.event(Event::StepStart {
+            index: 0,
+            of: 0,
+            label: "empty".into(),
+        });
+        assert_eq!(empty.steps.as_ref().unwrap().position(), 0);
     }
 }
