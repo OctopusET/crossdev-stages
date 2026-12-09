@@ -65,13 +65,16 @@ pub fn spec_toml(
     package_use: &[String],
     make_conf: &[(&str, String)],
 ) -> Result<String> {
-    let package_use = package_use
-        .iter()
-        .filter_map(|line| {
+    let package_use = {
+        let mut map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for line in package_use {
             let mut words = line.split_whitespace();
-            Some((words.next()?, words.collect()))
-        })
-        .collect();
+            if let Some(atom) = words.next() {
+                map.entry(atom).or_default().extend(words);
+            }
+        }
+        map
+    };
     let make_conf = make_conf
         .iter()
         .filter(|(name, _)| !SPEC_OWNED.contains(name))
@@ -170,6 +173,40 @@ mod tests {
         assert_eq!(busybox.len(), 2);
         let make_conf = spec["make-conf"].as_table().unwrap();
         assert_eq!(make_conf.keys().collect::<Vec<_>>(), ["MAKEOPTS"]);
+    }
+
+    #[test]
+    fn spec_merges_duplicate_package_use_atoms_in_order() {
+        let text = spec_toml(
+            "riscv64-unknown-linux-gnu",
+            "default/linux/riscv/23.0/rv64/lp64d",
+            "-O2 -pipe",
+            "=sys-devel/gcc-16.2*",
+            &[
+                "sys-apps/busybox static".into(),
+                "   ".into(),
+                "dev-vcs/git -iconv".into(),
+                "sys-apps/busybox -pam savedconfig".into(),
+                "sys-apps/busybox".into(),
+            ],
+            &[],
+        )
+        .unwrap();
+        let spec: toml::Table = toml::from_str(&text).unwrap();
+        let busybox: Vec<&str> = spec["package-use"]["sys-apps/busybox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(busybox, ["static", "-pam", "savedconfig"]);
+        let git: Vec<&str> = spec["package-use"]["dev-vcs/git"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(git, ["-iconv"]);
     }
 
     #[test]
